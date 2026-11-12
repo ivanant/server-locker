@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Test
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./...
+      - name: Vet
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath ./cmd/server-locker
