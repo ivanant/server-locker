@@ -10,12 +10,14 @@ import (
 )
 
 type fakeBackend struct {
-	items        []Rule
-	authorizeErr error
-	listErr      error
-	added        []Rule
-	revoked      []Rule
-	nextID       int
+	items          []Rule
+	authorizeErr   error
+	listErr        error
+	added          []Rule
+	revoked        []Rule
+	nextID         int
+	duplicateTimes int
+	authorizeCalls int
 }
 
 func (f *fakeBackend) ListIngress(context.Context, Target) ([]Rule, error) {
@@ -28,6 +30,10 @@ func (f *fakeBackend) ListIngress(context.Context, Target) ([]Rule, error) {
 }
 
 func (f *fakeBackend) Authorize(_ context.Context, _ Target, r Rule) error {
+	f.authorizeCalls++
+	if f.duplicateTimes > 0 && f.authorizeCalls <= f.duplicateTimes {
+		return fmt.Errorf("%w: duplicate", ErrRuleExists)
+	}
 	if f.authorizeErr != nil {
 		return f.authorizeErr
 	}
@@ -93,7 +99,7 @@ func TestSyncAddsEveryPort(t *testing.T) {
 	}
 }
 
-func TestSyncRemovesOwnOlderRules(t *testing.T) {
+func TestSyncLeavesSameIPRulesUntouched(t *testing.T) {
 	now := time.Now()
 	b := &fakeBackend{items: []Rule{
 		managedRule("old-22", "1.2.3.4", 22, "ivan-pc", now.Add(-2*time.Hour)),
@@ -104,8 +110,11 @@ func TestSyncRemovesOwnOlderRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Added != 2 || res.OwnRemoved != 2 {
+	if res.Added != 0 || res.OwnRemoved != 0 || res.Expired != 0 || res.Replaced != 0 {
 		t.Fatalf("result = %+v", res)
+	}
+	if len(b.revoked) != 0 || b.authorizeCalls != 0 {
+		t.Fatalf("revoked %d, authorize calls %d", len(b.revoked), b.authorizeCalls)
 	}
 	if len(b.items) != 2 {
 		t.Fatalf("left %d rules, want 2", len(b.items))
@@ -123,8 +132,47 @@ func TestSyncRemovesOwnRulesForOldIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.OwnRemoved != 2 || len(b.items) != 1 || b.items[0].ID == "" {
+	if res.OwnRemoved != 2 || res.Added != 1 || len(b.items) != 1 {
 		t.Fatalf("result = %+v items = %+v", res, b.items)
+	}
+	if b.items[0].Description != "server-locker:ivan-pc" || b.items[0].Port != 22 {
+		t.Fatalf("items = %+v", b.items)
+	}
+}
+
+func TestSyncAddsOnlyMissingPorts(t *testing.T) {
+	now := time.Now()
+	b := &fakeBackend{items: []Rule{
+		managedRule("current-22", "1.2.3.4", 22, "ivan-pc", now.Add(-time.Hour)),
+	}}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22, 3900}, "ivan-pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 1 || len(b.added) != 1 || b.added[0].Port != 3900 {
+		t.Fatalf("result = %+v added = %+v", res, b.added)
+	}
+	if len(b.items) != 2 {
+		t.Fatalf("items = %d, want 2", len(b.items))
+	}
+}
+
+func TestSyncRotatesExpiredOwnRule(t *testing.T) {
+	now := time.Now()
+	b := &fakeBackend{items: []Rule{
+		managedRule("old", "1.2.3.4", 22, "ivan-pc", now.Add(-13*time.Hour)),
+	}}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Expired != 1 || res.Added != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(b.items) != 1 || b.items[0].Description != "server-locker:ivan-pc" {
+		t.Fatalf("items = %+v", b.items)
 	}
 }
 
@@ -184,12 +232,12 @@ func TestSyncExpiresLegacyRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Replaced != 1 || len(b.items) != 2 {
+	if res.Expired != 1 || len(b.items) != 2 {
 		t.Fatalf("result = %+v items = %d", res, len(b.items))
 	}
 }
 
-func TestSyncAddFailureSkipsCleanup(t *testing.T) {
+func TestSyncAddFailureAfterExpiry(t *testing.T) {
 	now := time.Now()
 	b := &fakeBackend{
 		items:        []Rule{managedRule("old", "1.2.3.4", 22, "ivan-pc", now.Add(-25*time.Hour))},
@@ -199,12 +247,13 @@ func TestSyncAddFailureSkipsCleanup(t *testing.T) {
 	if _, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc"); err == nil {
 		t.Fatal("expected error")
 	}
-	if len(b.revoked) != 0 {
-		t.Fatalf("revoked %d rules, want 0", len(b.revoked))
+	// The 25h-old rule is expired before the add is attempted.
+	if len(b.revoked) != 1 || len(b.items) != 0 {
+		t.Fatalf("revoked %d rules, items %d", len(b.revoked), len(b.items))
 	}
 }
 
-func TestSyncDuplicateFallbackKeepsNewest(t *testing.T) {
+func TestSyncKeepsCurrentIPRulesAndExpiresStale(t *testing.T) {
 	now := time.Now()
 	b := &fakeBackend{
 		items: []Rule{
@@ -217,12 +266,15 @@ func TestSyncDuplicateFallbackKeepsNewest(t *testing.T) {
 	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
 	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
 	if err != nil {
-		t.Fatalf("duplicate fallback should be non-fatal: %v", err)
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if res.OwnRemoved != 1 || res.Expired != 1 {
+	if res.Expired != 1 || res.OwnRemoved != 0 || res.Added != 0 {
 		t.Fatalf("result = %+v", res)
 	}
-	if len(b.items) != 1 || b.items[0].ID != "newer" {
+	if b.authorizeCalls != 0 {
+		t.Fatalf("authorize calls = %d, want 0", b.authorizeCalls)
+	}
+	if len(b.items) != 2 {
 		t.Fatalf("items = %+v", b.items)
 	}
 }
@@ -257,7 +309,7 @@ func TestSyncReplacesExpiredLegacyRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Replaced != 1 || res.Added != 1 {
+	if res.Expired != 1 || res.Added != 1 {
 		t.Fatalf("result = %+v", res)
 	}
 	if len(b.items) != 1 || b.items[0].Description != "server-locker:ivan-pc" {
@@ -295,6 +347,52 @@ func TestSyncKeepsFreshLegacyRuleForOtherIP(t *testing.T) {
 	}
 	if res.Replaced != 0 || len(b.items) != 2 {
 		t.Fatalf("result = %+v items = %d", res, len(b.items))
+	}
+}
+
+func withFastRetries(t *testing.T) {
+	t.Helper()
+	old := authorizeRetryDelays
+	authorizeRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { authorizeRetryDelays = old })
+}
+
+// After a legacy blocker is revoked, Aliyun can keep reporting the tuple as a
+// duplicate for a few seconds. The sync must retry instead of silently leaving
+// the port closed.
+func TestSyncRetriesWhileDeletedRuleIsStillCached(t *testing.T) {
+	withFastRetries(t)
+	now := time.Now()
+	b := &fakeBackend{
+		items:          []Rule{legacyRule("legacy-current", "1.2.3.4", 22, "a1b2c3d4e5f6", now.Add(-time.Hour))},
+		duplicateTimes: 2,
+	}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Replaced != 1 || res.Added != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(b.items) != 1 || b.items[0].Description != "server-locker:ivan-pc" {
+		t.Fatalf("items = %+v", b.items)
+	}
+}
+
+func TestSyncFailsWhenDuplicateNeverClears(t *testing.T) {
+	withFastRetries(t)
+	now := time.Now()
+	b := &fakeBackend{
+		items:          []Rule{legacyRule("legacy-current", "1.2.3.4", 22, "a1b2c3d4e5f6", now.Add(-time.Hour))},
+		duplicateTimes: 1000,
+	}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	if _, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc"); err == nil {
+		t.Fatal("expected an error instead of a silent success")
+	}
+	if len(b.added) != 0 {
+		t.Fatalf("added %d rules, want 0", len(b.added))
 	}
 }
 

@@ -228,12 +228,14 @@ type Syncer struct {
 }
 
 // Sync implements the refresh policy:
-//  1. expire managed rules created more than 12h ago and replace legacy rules
-//     that occupy the current IP+port;
-//  2. add a rule for every configured port, described as "server-locker:<name>";
-//  3. remove this machine's older rules, whatever IP or port they cover.
+//  1. delete every managed rule created more than 12h ago;
+//  2. keep this machine's rules for the current IP and configured ports
+//     unchanged, without adding duplicate rules on every refresh;
+//  3. delete this machine's rules for another IP (or a port that is no longer
+//     configured) and add rules for the current IP.
 //
-// Rules reused after a duplicate error are never removed in the same pass.
+// Legacy "server-locker:v1:..." rules holding a port we need are replaced,
+// because Aliyun rejects a duplicate tuple until the old rule is gone.
 func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int, device string) (Result, error) {
 	var result Result
 	if len(ports) == 0 {
@@ -252,16 +254,9 @@ func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int
 	revoked := make(map[string]struct{})
 	var firstErr error
 
-	// Expire first: a rule that outlived 12h is removed. Legacy rules
-	// ("server-locker:v1:...") are also replaced when they occupy the current
-	// IP+port, because Aliyun rejects a duplicate tuple and the new description
-	// could otherwise never take over. This machine's own rules are left to the
-	// explicit removal step below so they are replaced without a gap.
+	// 1. A rule that outlived 12h is removed, whoever created it.
 	for _, r := range before {
-		if sameDevice(r, device) {
-			continue
-		}
-		if !r.Expired(now) && !blocksCurrent(r, ip, ports) {
+		if !r.Expired(now) {
 			continue
 		}
 		if err := s.Backend.Revoke(ctx, target, r); err != nil {
@@ -274,81 +269,26 @@ func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int
 			continue
 		}
 		revoked[r.RuleKey()] = struct{}{}
-		if r.IsLegacy() {
-			result.Replaced++
-		} else {
-			result.Expired++
-		}
+		result.Expired++
 	}
 
-	added := make(map[int]bool, len(ports))
-	duplicateFallback := make(map[int]bool)
+	// 2. Keep this machine's rules for the current IP and configured ports;
+	// delete its rules for an old IP or a port that is no longer configured.
+	configured := make(map[int]bool, len(ports))
 	for _, port := range ports {
-		rule := Rule{
-			Protocol:    "TCP",
-			Port:        port,
-			PortRange:   PortRange(port),
-			SourceCIDR:  ip + "/32",
-			Description: NewDescription(device),
-			Policy:      "accept",
-			Priority:    1,
-		}
-		if err := s.Backend.Authorize(ctx, target, rule); err != nil {
-			if errors.Is(err, ErrRuleExists) {
-				duplicateFallback[port] = true
-				if s.Log != nil {
-					s.Log.Warn("rule already exists, reusing existing rule", "target", target.DisplayName(), "port", port)
-				}
-				continue
-			}
-			if s.Log != nil {
-				s.Log.Error("authorize failed", "target", target.DisplayName(), "port", port, "error", err)
-			}
-			return result, fmt.Errorf("authorize port %d: %w", port, err)
-		}
-		added[port] = true
-		result.Added++
+		configured[port] = true
 	}
-
-	if !anyMap(added) && len(duplicateFallback) == 0 {
-		return result, errors.New("no rule was added")
-	}
-
-	// For a port that hit a duplicate, the newest existing managed rule for the
-	// same IP+port is the rule currently in effect; never delete it. It may
-	// belong to another machine sharing the NAT IP, or be a fresh legacy rule.
-	keepKeys := make(map[string]struct{})
-	for _, port := range ports {
-		if !duplicateFallback[port] {
-			continue
-		}
-		var matching []Rule
-		for _, r := range before {
-			if _, done := revoked[r.RuleKey()]; done {
-				continue
-			}
-			if SameCurrent(r, ip, port) {
-				matching = append(matching, r)
-			}
-		}
-		if len(matching) == 0 {
-			if s.Log != nil {
-				s.Log.Warn("duplicate rule is not managed by server-locker", "target", target.DisplayName())
-			}
-			continue
-		}
-		keepKeys[newest(matching).RuleKey()] = struct{}{}
-	}
-
-	// Remove this machine's older rules now that the new ones are in place.
+	covered := make(map[int]bool, len(ports))
 	for _, r := range before {
+		if _, done := revoked[r.RuleKey()]; done {
+			continue
+		}
 		if !sameDevice(r, device) {
 			continue
 		}
-		if _, keep := keepKeys[r.RuleKey()]; keep {
-			continue
-		}
-		if _, done := revoked[r.RuleKey()]; done {
+		port, ok := ParsePortRange(r.PortRange)
+		if ok && r.IsTCP() && configured[port] && r.SourceIP() == ip {
+			covered[port] = true
 			continue
 		}
 		if err := s.Backend.Revoke(ctx, target, r); err != nil {
@@ -360,22 +300,152 @@ func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int
 			}
 			continue
 		}
+		revoked[r.RuleKey()] = struct{}{}
 		result.OwnRemoved++
+	}
+
+	// 3. Legacy rules that still hold a port we need are replaced first:
+	// Aliyun rejects a duplicate tuple, so the new description cannot be
+	// written while the old rule exists.
+	for _, r := range before {
+		if _, done := revoked[r.RuleKey()]; done {
+			continue
+		}
+		if !r.IsLegacy() || !r.IsTCP() {
+			continue
+		}
+		port, ok := ParsePortRange(r.PortRange)
+		if !ok || !configured[port] || covered[port] || r.SourceIP() != ip {
+			continue
+		}
+		if err := s.Backend.Revoke(ctx, target, r); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("replace legacy rule %s port %s: %w", target.DisplayName(), r.PortRange, err)
+			}
+			if s.Log != nil {
+				s.Log.Error("replace legacy rule failed", "target", target.DisplayName(), "rule", r.ID, "error", err)
+			}
+			continue
+		}
+		revoked[r.RuleKey()] = struct{}{}
+		result.Replaced++
+	}
+
+	// 4. Add a rule for every configured port that is not covered yet.
+	for _, port := range ports {
+		if covered[port] {
+			continue
+		}
+		rule := Rule{
+			Protocol:    "TCP",
+			Port:        port,
+			PortRange:   PortRange(port),
+			SourceCIDR:  ip + "/32",
+			Description: NewDescription(device),
+			Policy:      "accept",
+			Priority:    1,
+		}
+		err := s.Backend.Authorize(ctx, target, rule)
+		if err == nil {
+			result.Added++
+			continue
+		}
+		if !errors.Is(err, ErrRuleExists) {
+			if s.Log != nil {
+				s.Log.Error("authorize failed", "target", target.DisplayName(), "port", port, "error", err)
+			}
+			return result, fmt.Errorf("authorize port %d: %w", port, err)
+		}
+
+		// Another machine's managed rule already allows this port.
+		if len(matchingCurrent(before, revoked, ip, port)) > 0 {
+			if s.Log != nil {
+				s.Log.Warn("rule already exists, reusing existing rule", "target", target.DisplayName(), "port", port)
+			}
+			continue
+		}
+		// A manual (unmanaged) rule already allows this port.
+		if hasTuple(before, revoked, ip, port) {
+			if s.Log != nil {
+				s.Log.Warn("port already allowed by a rule not managed by server-locker", "target", target.DisplayName(), "port", port)
+			}
+			continue
+		}
+
+		// The duplicate is a rule we just deleted and whose removal has not
+		// propagated yet: retry instead of silently leaving the port closed.
+		err = s.retryAuthorize(ctx, target, rule)
+		if err == nil {
+			result.Added++
+			continue
+		}
+		if s.Log != nil {
+			s.Log.Error("authorize after replacing rule failed", "target", target.DisplayName(), "port", port, "error", err)
+		}
+		return result, fmt.Errorf("authorize port %d after replacing its rule: %w", port, err)
 	}
 	return result, firstErr
 }
 
-// blocksCurrent reports whether a legacy rule occupies the current IP and one
-// of the configured ports. Such a rule makes Authorize fail with a duplicate
-// error, so it has to be removed before the new description can be written.
-func blocksCurrent(rule Rule, ip string, ports []int) bool {
-	if !rule.IsLegacy() {
-		return false
-	}
-	for _, port := range ports {
-		if SameCurrent(rule, ip, port) {
-			return true
+// authorizeRetryDelays is the wait before each retry when Aliyun reports a
+// duplicate that is not present in the rule list. That usually means a rule we
+// just revoked is still cached, so the retry waits for the deletion to land.
+var authorizeRetryDelays = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
+
+// retryAuthorize retries only on duplicate errors; other errors are returned
+// immediately.
+func (s *Syncer) retryAuthorize(ctx context.Context, target Target, rule Rule) error {
+	var err error
+	for attempt := 0; attempt <= len(authorizeRetryDelays); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(authorizeRetryDelays[attempt-1]):
+			}
 		}
+		err = s.Backend.Authorize(ctx, target, rule)
+		if err == nil || !errors.Is(err, ErrRuleExists) {
+			return err
+		}
+	}
+	return err
+}
+
+// matchingCurrent returns the managed rules for this IP+port that still exist.
+func matchingCurrent(rules []Rule, revoked map[string]struct{}, ip string, port int) []Rule {
+	var out []Rule
+	for _, r := range rules {
+		if _, done := revoked[r.RuleKey()]; done {
+			continue
+		}
+		if SameCurrent(r, ip, port) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// hasTuple reports whether any rule (managed or manual) still occupies the
+// protocol+port+source tuple, which is what Aliyun uses for duplicate checks.
+func hasTuple(rules []Rule, revoked map[string]struct{}, ip string, port int) bool {
+	for _, r := range rules {
+		if _, done := revoked[r.RuleKey()]; done {
+			continue
+		}
+		if !r.IsTCP() {
+			continue
+		}
+		if p, ok := ParsePortRange(r.PortRange); !ok || p != port {
+			continue
+		}
+		if r.SourceIP() != ip {
+			continue
+		}
+		if !strings.EqualFold(r.Policy, "accept") || r.Priority != 1 {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -420,24 +490,4 @@ func (s *Syncer) now() time.Time {
 		return s.Now()
 	}
 	return time.Now()
-}
-
-func newest(items []Rule) Rule {
-	best := items[0]
-	bestTime := best.EffectiveTime()
-	for _, item := range items[1:] {
-		t := item.EffectiveTime()
-		if t.After(bestTime) || (t.Equal(bestTime) && item.RuleKey() > best.RuleKey()) {
-			best = item
-			bestTime = t
-		}
-	}
-	return best
-}
-
-func anyMap(m map[int]bool) bool {
-	for _, v := range m {
-		return v
-	}
-	return false
 }
