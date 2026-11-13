@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -56,41 +57,54 @@ func managedRule(id, ip string, port int, device string, at time.Time) Rule {
 		Port:        port,
 		PortRange:   PortRange(port),
 		SourceCIDR:  ip + "/32",
-		Description: NewDescription(device, at),
+		Description: NewDescription(device),
 		Policy:      "accept",
 		Priority:    1,
 		CreatedAt:   at,
 	}
 }
 
+// legacyRule builds a description in the old server-locker:v1 format.
+func legacyRule(id, ip string, port int, device string, at time.Time) Rule {
+	r := managedRule(id, ip, port, device, at)
+	r.CreatedAt = time.Time{}
+	r.Description = fmt.Sprintf("server-locker:v1:%d:%s", at.UnixMilli(), device)
+	return r
+}
+
 func TestSyncAddsEveryPort(t *testing.T) {
 	b := &fakeBackend{}
 	now := time.Now()
 	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
-	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22, 3900}, "aaaaaaaaaaaa")
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22, 3900}, "ivan-pc")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Added != 2 || len(b.added) != 2 {
 		t.Fatalf("added=%d backend=%d", res.Added, len(b.added))
 	}
+	for _, r := range b.added {
+		if r.Description != "server-locker:ivan-pc" {
+			t.Fatalf("description = %q", r.Description)
+		}
+	}
 	if len(b.revoked) != 0 {
 		t.Fatalf("unexpected revoked %d", len(b.revoked))
 	}
 }
 
-func TestSyncDedupesSameIPAndPort(t *testing.T) {
+func TestSyncRemovesOwnOlderRules(t *testing.T) {
 	now := time.Now()
 	b := &fakeBackend{items: []Rule{
-		managedRule("old-22", "1.2.3.4", 22, "aaaaaaaaaaaa", now.Add(-2*time.Hour)),
-		managedRule("old-3900", "1.2.3.4", 3900, "aaaaaaaaaaaa", now.Add(-2*time.Hour)),
+		managedRule("old-22", "1.2.3.4", 22, "ivan-pc", now.Add(-2*time.Hour)),
+		managedRule("old-3900", "1.2.3.4", 3900, "ivan-pc", now.Add(-2*time.Hour)),
 	}}
 	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
-	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22, 3900}, "aaaaaaaaaaaa")
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22, 3900}, "ivan-pc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Added != 2 || res.Deduped != 2 {
+	if res.Added != 2 || res.OwnRemoved != 2 {
 		t.Fatalf("result = %+v", res)
 	}
 	if len(b.items) != 2 {
@@ -98,16 +112,32 @@ func TestSyncDedupesSameIPAndPort(t *testing.T) {
 	}
 }
 
-func TestSyncDoesNotTouchOtherIP(t *testing.T) {
+func TestSyncRemovesOwnRulesForOldIP(t *testing.T) {
 	now := time.Now()
-	other := managedRule("other", "5.6.7.8", 22, "bbbbbbbbbbbb", now.Add(-time.Hour))
+	b := &fakeBackend{items: []Rule{
+		managedRule("old-ip", "5.6.7.8", 22, "ivan-pc", now.Add(-time.Hour)),
+		managedRule("removed-port", "1.2.3.4", 8080, "ivan-pc", now.Add(-time.Hour)),
+	}}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OwnRemoved != 2 || len(b.items) != 1 || b.items[0].ID == "" {
+		t.Fatalf("result = %+v items = %+v", res, b.items)
+	}
+}
+
+func TestSyncDoesNotTouchOtherDevice(t *testing.T) {
+	now := time.Now()
+	other := managedRule("other", "5.6.7.8", 22, "colleague-pc", now.Add(-time.Hour))
 	b := &fakeBackend{items: []Rule{other}}
 	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
-	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "aaaaaaaaaaaa")
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Deduped != 0 || res.StaleDeleted != 0 {
+	if res.OwnRemoved != 0 || res.Expired != 0 {
 		t.Fatalf("result = %+v", res)
 	}
 	if len(b.items) != 2 {
@@ -115,33 +145,58 @@ func TestSyncDoesNotTouchOtherIP(t *testing.T) {
 	}
 }
 
-func TestSyncDeletesAllManagedOlderThan24h(t *testing.T) {
+func TestSyncExpiresRulesOlderThan12h(t *testing.T) {
 	now := time.Now()
 	b := &fakeBackend{items: []Rule{
-		managedRule("stale-other", "5.6.7.8", 22, "bbbbbbbbbbbb", now.Add(-25*time.Hour)),
-		managedRule("fresh-other", "5.6.7.9", 22, "bbbbbbbbbbbb", now.Add(-time.Hour)),
+		managedRule("stale-other", "5.6.7.8", 22, "colleague-pc", now.Add(-25*time.Hour)),
+		managedRule("fresh-other", "5.6.7.9", 22, "colleague-pc", now.Add(-time.Hour)),
+		managedRule("eleven-hours", "5.6.7.10", 22, "colleague-pc", now.Add(-11*time.Hour)),
+		managedRule("thirteen-hours", "5.6.7.11", 22, "colleague-pc", now.Add(-13*time.Hour)),
 	}}
 	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
-	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "aaaaaaaaaaaa")
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.StaleDeleted != 1 {
+	if res.Expired != 2 {
 		t.Fatalf("result = %+v", res)
 	}
-	if len(b.items) != 2 { // new current + fresh other
-		t.Fatalf("left %d rules, want 2", len(b.items))
+	kept := make(map[string]bool)
+	for _, r := range b.items {
+		kept[r.ID] = true
+	}
+	if !kept["fresh-other"] || !kept["eleven-hours"] {
+		t.Fatalf("fresh rules were removed: %+v", b.items)
+	}
+	if kept["stale-other"] || kept["thirteen-hours"] {
+		t.Fatalf("expired rules survived: %+v", b.items)
+	}
+}
+
+func TestSyncExpiresLegacyRules(t *testing.T) {
+	now := time.Now()
+	b := &fakeBackend{items: []Rule{
+		legacyRule("legacy-old", "5.6.7.8", 22, "a1b2c3d4e5f6", now.Add(-13*time.Hour)),
+		legacyRule("legacy-new", "5.6.7.9", 22, "a1b2c3d4e5f6", now.Add(-time.Hour)),
+	}}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Replaced != 1 || len(b.items) != 2 {
+		t.Fatalf("result = %+v items = %d", res, len(b.items))
 	}
 }
 
 func TestSyncAddFailureSkipsCleanup(t *testing.T) {
 	now := time.Now()
 	b := &fakeBackend{
-		items:        []Rule{managedRule("old", "1.2.3.4", 22, "aaaaaaaaaaaa", now.Add(-25*time.Hour))},
+		items:        []Rule{managedRule("old", "1.2.3.4", 22, "ivan-pc", now.Add(-25*time.Hour))},
 		authorizeErr: errors.New("boom"),
 	}
 	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
-	if _, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "aaaaaaaaaaaa"); err == nil {
+	if _, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc"); err == nil {
 		t.Fatal("expected error")
 	}
 	if len(b.revoked) != 0 {
@@ -153,21 +208,18 @@ func TestSyncDuplicateFallbackKeepsNewest(t *testing.T) {
 	now := time.Now()
 	b := &fakeBackend{
 		items: []Rule{
-			managedRule("old", "1.2.3.4", 22, "aaaaaaaaaaaa", now.Add(-2*time.Hour)),
-			managedRule("newer", "1.2.3.4", 22, "aaaaaaaaaaaa", now.Add(-time.Hour)),
-			managedRule("stale-other", "5.6.7.8", 22, "bbbbbbbbbbbb", now.Add(-25*time.Hour)),
+			managedRule("old", "1.2.3.4", 22, "ivan-pc", now.Add(-2*time.Hour)),
+			managedRule("newer", "1.2.3.4", 22, "ivan-pc", now.Add(-time.Hour)),
+			managedRule("stale-other", "5.6.7.8", 22, "colleague-pc", now.Add(-25*time.Hour)),
 		},
 		authorizeErr: fmt.Errorf("%w: duplicate", ErrRuleExists),
 	}
 	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
-	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "aaaaaaaaaaaa")
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
 	if err != nil {
 		t.Fatalf("duplicate fallback should be non-fatal: %v", err)
 	}
-	if res.SkippedCleanup {
-		t.Fatalf("expected cleanup to run, got %+v", res)
-	}
-	if res.Deduped != 1 || res.StaleDeleted != 1 {
+	if res.OwnRemoved != 1 || res.Expired != 1 {
 		t.Fatalf("result = %+v", res)
 	}
 	if len(b.items) != 1 || b.items[0].ID != "newer" {
@@ -175,32 +227,162 @@ func TestSyncDuplicateFallbackKeepsNewest(t *testing.T) {
 	}
 }
 
-func TestCleanupOwnOnly(t *testing.T) {
+func TestSyncDuplicateWithManualRuleKeepsIt(t *testing.T) {
+	now := time.Now()
+	b := &fakeBackend{
+		items: []Rule{{
+			ID: "manual", Protocol: "TCP", Port: 22, PortRange: "22/22",
+			SourceCIDR: "1.2.3.4/32", Description: "created by hand",
+			Policy: "accept", Priority: 1, CreatedAt: now.Add(-time.Hour),
+		}},
+		authorizeErr: fmt.Errorf("%w: duplicate", ErrRuleExists),
+	}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
+	if err != nil {
+		t.Fatalf("duplicate fallback should be non-fatal: %v", err)
+	}
+	if len(b.revoked) != 0 || len(b.items) != 1 {
+		t.Fatalf("result = %+v revoked = %d items = %d", res, len(b.revoked), len(b.items))
+	}
+}
+
+func TestSyncReplacesExpiredLegacyRule(t *testing.T) {
+	now := time.Now()
 	b := &fakeBackend{items: []Rule{
-		managedRule("mine", "1.2.3.4", 22, "aaaaaaaaaaaa", time.Now()),
-		managedRule("other-device", "1.2.3.4", 22, "bbbbbbbbbbbb", time.Now()),
-		managedRule("other-ip", "5.6.7.8", 22, "aaaaaaaaaaaa", time.Now()),
+		legacyRule("legacy-current", "1.2.3.4", 22, "a1b2c3d4e5f6", now.Add(-13*time.Hour)),
 	}}
-	n, err := CleanupOwn(context.Background(), b, Target{GroupID: "sg-1"}, "1.2.3.4", "aaaaaaaaaaaa")
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 || len(b.items) != 2 {
+	if res.Replaced != 1 || res.Added != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(b.items) != 1 || b.items[0].Description != "server-locker:ivan-pc" {
+		t.Fatalf("items = %+v", b.items)
+	}
+}
+
+func TestSyncReplacesFreshLegacyRuleOnCurrentPort(t *testing.T) {
+	now := time.Now()
+	b := &fakeBackend{items: []Rule{
+		legacyRule("legacy-current", "1.2.3.4", 22, "a1b2c3d4e5f6", now.Add(-time.Hour)),
+	}}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Replaced != 1 || res.Added != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(b.items) != 1 || b.items[0].Description != "server-locker:ivan-pc" {
+		t.Fatalf("items = %+v", b.items)
+	}
+}
+
+func TestSyncKeepsFreshLegacyRuleForOtherIP(t *testing.T) {
+	now := time.Now()
+	b := &fakeBackend{items: []Rule{
+		legacyRule("legacy-other-ip", "5.6.7.8", 22, "a1b2c3d4e5f6", now.Add(-time.Hour)),
+	}}
+	s := &Syncer{Backend: b, Now: func() time.Time { return now }}
+	res, err := s.Sync(context.Background(), Target{GroupID: "sg-1"}, "1.2.3.4", []int{22}, "ivan-pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Replaced != 0 || len(b.items) != 2 {
+		t.Fatalf("result = %+v items = %d", res, len(b.items))
+	}
+}
+
+func TestCleanupDevice(t *testing.T) {
+	b := &fakeBackend{items: []Rule{
+		managedRule("mine-current", "1.2.3.4", 22, "ivan-pc", time.Now()),
+		managedRule("mine-old-ip", "5.6.7.8", 22, "ivan-pc", time.Now()),
+		managedRule("other-device", "1.2.3.4", 22, "colleague-pc", time.Now()),
+		managedRule("legacy", "1.2.3.4", 22, "a1b2c3d4e5f6", time.Now()),
+	}}
+	n, err := CleanupDevice(context.Background(), b, Target{GroupID: "sg-1"}, "IVAN-PC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 || len(b.items) != 2 {
 		t.Fatalf("n=%d items=%d", n, len(b.items))
 	}
 }
 
+func TestExpired(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name string
+		rule Rule
+		want bool
+	}{
+		{"fresh", managedRule("a", "1.2.3.4", 22, "ivan-pc", now.Add(-11*time.Hour)), false},
+		{"old", managedRule("b", "1.2.3.4", 22, "ivan-pc", now.Add(-13*time.Hour)), true},
+		{"no creation time", Rule{Description: NewDescription("ivan-pc")}, false},
+		{"legacy old", legacyRule("c", "1.2.3.4", 22, "a1b2c3d4e5f6", now.Add(-13*time.Hour)), true},
+		{"manual", Rule{Description: "created by hand", CreatedAt: now.Add(-48 * time.Hour)}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.rule.Expired(now); got != tc.want {
+			t.Errorf("%s: Expired = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestParseManaged(t *testing.T) {
-	at := time.UnixMilli(1762920133123)
-	desc := NewDescription("a1b2c3d4e5f6", at)
-	m, ok := ParseManaged(desc)
+	m, ok := ParseManaged(NewDescription("DESKTOP-ABC123"))
 	if !ok {
 		t.Fatal("not parsed")
 	}
-	if m.DeviceID != "a1b2c3d4e5f6" || !m.CreatedAt.Equal(at) {
+	if m.Device != "DESKTOP-ABC123" || !m.CreatedAt.IsZero() {
 		t.Fatalf("managed = %+v", m)
 	}
-	if _, ok := ParseManaged("manual rule"); ok {
-		t.Fatal("manual rule parsed")
+
+	at := time.UnixMilli(1762920133123)
+	legacy, ok := ParseManaged(fmt.Sprintf("server-locker:v1:%d:a1b2c3d4e5f6", at.UnixMilli()))
+	if !ok || legacy.Device != "a1b2c3d4e5f6" || !legacy.CreatedAt.Equal(at) {
+		t.Fatalf("legacy managed = %+v ok=%v", legacy, ok)
+	}
+
+	for _, desc := range []string{"manual rule", "", "server-locker:", "Server-Locker:ivan-pc"} {
+		if _, ok := ParseManaged(desc); ok {
+			t.Fatalf("%q parsed as managed", desc)
+		}
+	}
+}
+
+func TestSanitizeDevice(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"DESKTOP-ABC123", "DESKTOP-ABC123"},
+		{"  ivan-pc  ", "ivan-pc"},
+		{"ivan:pc", "ivan-pc"},
+		{"my laptop (home)", "my-laptop-home"},
+		{"ivan的笔记本", "ivan的笔记本"},
+		{"a::b", "a-b"},
+		{"", ""},
+		{":::", ""},
+	}
+	for _, tc := range cases {
+		if got := SanitizeDevice(tc.in); got != tc.want {
+			t.Errorf("SanitizeDevice(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNewDescriptionAlwaysParses(t *testing.T) {
+	for _, name := range []string{"", ":::", "my:pc", "名字 带空格", strings.Repeat("x", 200)} {
+		desc := NewDescription(name)
+		m, ok := ParseManaged(desc)
+		if !ok {
+			t.Fatalf("description %q did not parse", desc)
+		}
+		if m.Device == "" || len([]rune(m.Device)) > maxDeviceLen {
+			t.Fatalf("device %q out of range", m.Device)
+		}
 	}
 }

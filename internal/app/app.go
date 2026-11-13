@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -46,12 +47,12 @@ type Event struct {
 }
 
 type Controller struct {
-	cfg      *config.Config
-	targets  []rules.Target
-	backend  rules.Backend
-	fetcher  *publicip.Fetcher
-	deviceID string
-	log      *slog.Logger
+	cfg     *config.Config
+	targets []rules.Target
+	backend rules.Backend
+	fetcher *publicip.Fetcher
+	device  string
+	log     *slog.Logger
 
 	events    chan Event
 	refreshCh chan struct{}
@@ -61,6 +62,7 @@ type Controller struct {
 	retryCount int
 	lastIP     string
 	last       Snapshot
+	applied    bool
 }
 
 var retryDelays = []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
@@ -73,12 +75,24 @@ func NewDeviceID() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+// NewDeviceName returns the machine name written into rule descriptions so the
+// machine can be recognized in the Aliyun console. It uses the hostname and
+// falls back to a random id only when the hostname is unavailable.
+func NewDeviceName() (string, error) {
+	if host, err := os.Hostname(); err == nil {
+		if name := rules.SanitizeDevice(host); name != "" {
+			return name, nil
+		}
+	}
+	return NewDeviceID()
+}
+
 func New(
 	cfg *config.Config,
 	targets []rules.Target,
 	backend rules.Backend,
 	fetcher *publicip.Fetcher,
-	deviceID string,
+	device string,
 	log *slog.Logger,
 ) *Controller {
 	if log == nil {
@@ -89,7 +103,7 @@ func New(
 		targets:   targets,
 		backend:   backend,
 		fetcher:   fetcher,
-		deviceID:  deviceID,
+		device:    device,
 		log:       log,
 		events:    make(chan Event, 64),
 		refreshCh: make(chan struct{}, 1),
@@ -99,6 +113,11 @@ func New(
 }
 
 func (c *Controller) Events() <-chan Event { return c.events }
+
+// Applied reports whether this process created at least one rule. Exit
+// cleanup only runs in that case, so a failed startup never wipes the
+// whitelist left by a previous healthy run.
+func (c *Controller) Applied() bool { return c.applied }
 
 func (c *Controller) Refresh() {
 	select {
@@ -157,7 +176,6 @@ func (c *Controller) sync(ctx context.Context) {
 		IP:     c.lastIP,
 	}
 	c.emitState(snap)
-	c.emitLog("正在解锁...")
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	ip, err := c.fetcher.Fetch(fetchCtx)
@@ -167,27 +185,30 @@ func (c *Controller) sync(ctx context.Context) {
 		return
 	}
 	snap.IP = ip
-	c.emitLog("公网 IP " + ip)
 
 	syncer := &rules.Syncer{Backend: c.backend, Now: func() time.Time { return c.now() }, Log: c.log}
 	var failures []string
-	totalAdded, totalDeduped, totalStale := 0, 0, 0
+	totalAdded, totalOwnRemoved, totalExpired, totalReplaced := 0, 0, 0, 0
 	for _, target := range c.targets {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		res, err := syncer.Sync(ctx, target, ip, c.cfg.Ports, c.deviceID)
+		res, err := syncer.Sync(ctx, target, ip, c.cfg.Ports, c.device)
+		if res.Added > 0 || err == nil {
+			// Even a partial sync created rules that exit cleanup should remove.
+			c.applied = true
+		}
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", target.DisplayName(), err))
 			c.emitLog(fmt.Sprintf("%s：同步失败：%v", target.DisplayName(), err))
 			continue
 		}
 		totalAdded += res.Added
-		totalDeduped += res.Deduped
-		totalStale += res.StaleDeleted
-		c.emitLog(fmt.Sprintf("%s：新增 %d，去重 %d，清理 %d", target.DisplayName(), res.Added, res.Deduped, res.StaleDeleted))
+		totalOwnRemoved += res.OwnRemoved
+		totalExpired += res.Expired
+		totalReplaced += res.Replaced
 	}
 
 	if len(failures) > 0 {
@@ -205,14 +226,38 @@ func (c *Controller) sync(ctx context.Context) {
 	c.retryCount = 0
 	c.lastIP = ip
 	c.emitState(snap)
-	c.emitLog(fmt.Sprintf("解锁成功：新增 %d，去重 %d，清理 %d", totalAdded, totalDeduped, totalStale))
 	c.log.Info("sync completed",
 		"ip", ip,
+		"device", c.device,
 		"added", totalAdded,
-		"deduped", totalDeduped,
-		"stale_deleted", totalStale,
+		"own_removed", totalOwnRemoved,
+		"expired", totalExpired,
+		"replaced", totalReplaced,
 		"targets", len(c.targets),
 	)
+}
+
+// CleanupOwn removes this machine's rules from every target. It is called on
+// exit (Ctrl+C, closing the terminal, quitting the UI) and is a no-op unless
+// this process already managed to apply rules, so a failed startup never wipes
+// the whitelist left by a previous healthy run.
+func (c *Controller) CleanupOwn(ctx context.Context) (int, error) {
+	if !c.applied {
+		return 0, nil
+	}
+	total := 0
+	var failures []string
+	for _, target := range c.targets {
+		n, err := rules.CleanupDevice(ctx, c.backend, target, c.device)
+		total += n
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", target.DisplayName(), err))
+		}
+	}
+	if len(failures) > 0 {
+		return total, fmt.Errorf("%s", strings.Join(failures, "; "))
+	}
+	return total, nil
 }
 
 func (c *Controller) fail(at time.Time, ip string, err error) {

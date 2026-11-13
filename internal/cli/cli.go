@@ -37,7 +37,7 @@ const usage = `server-locker 1.0.0
 run flags:
   --config <path>       使用外部配置（默认读取嵌入配置）
   --interval <duration> 开发测试用刷新间隔，最小 1m（默认 30m）
-  --once                只同步一次，不进入循环
+  --once                只同步一次，不进入循环（退出不清理规则）
   --no-color            禁用颜色
   --json                JSON Lines 输出（同时关闭 Bubble Tea）
   --verbose             输出更多日志到 stderr
@@ -103,8 +103,10 @@ func runCommand(args []string) int {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	sigCtx, stop := signal.NotifyContext(context.Background(), exitSignals()...)
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
 
 	backend, err := aliyun.New(cfg.Aliyun)
 	if err != nil {
@@ -117,16 +119,36 @@ func runCommand(args []string) int {
 		return 1
 	}
 
-	deviceID, err := app.NewDeviceID()
+	device, err := app.NewDeviceName()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "生成设备 ID 失败：", err)
+		fmt.Fprintln(os.Stderr, "生成设备名称失败：", err)
 		return 1
 	}
-	controller := app.New(cfg, targets, backend, publicip.New(), deviceID, logger)
+	controller := app.New(cfg, targets, backend, publicip.New(), device, logger)
+
+	var cleanupOnce sync.Once
+	cleanupOwn := func() {
+		cleanupOnce.Do(func() {
+			if *once || !controller.Applied() {
+				return
+			}
+			// Windows gives a closed console a few seconds before terminating the
+			// process, so keep the exit cleanup short.
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cleanupCancel()
+			n, err := controller.CleanupOwn(cleanupCtx)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "退出清理本机规则失败：", err)
+			}
+			if n > 0 {
+				fmt.Fprintf(os.Stderr, "已清理本机规则 %d 条\n", n)
+			}
+		})
+	}
 
 	if *once {
-		runCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
+		runCtx, stopRun := context.WithCancel(ctx)
+		defer stopRun()
 		go drainEvents(runCtx, controller.Events(), *jsonOut, os.Stdout)
 		if err := controller.RunOnce(runCtx); err != nil {
 			fmt.Fprintln(os.Stderr, "同步失败：", err)
@@ -148,6 +170,7 @@ func runCommand(args []string) int {
 		uiErr := terminal.Run(ctx, controller.Events(), controller.Refresh, *noColor, cfg.RefreshDuration())
 		stop()
 		wg.Wait()
+		cleanupOwn()
 		if uiErr != nil {
 			fmt.Fprintln(os.Stderr, "界面错误：", uiErr)
 			return 1
@@ -160,6 +183,7 @@ func runCommand(args []string) int {
 		fmt.Fprintln(os.Stderr, "运行失败：", err)
 		return 1
 	}
+	cleanupOwn()
 	return 0
 }
 
@@ -184,6 +208,12 @@ func doctorCommand(args []string) int {
 	}
 	fmt.Printf("配置来源: %s\n", cfg.Source)
 	fmt.Printf("端口: %v\n", cfg.Ports)
+	device, err := app.NewDeviceName()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "生成设备名称失败：", err)
+		return 1
+	}
+	fmt.Printf("设备名称: %s\n", device)
 	targets, err := resolveTargets(ctx, backend, cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "安全组解析失败：", err)
@@ -198,19 +228,28 @@ func doctorCommand(args []string) int {
 		return 1
 	}
 	fmt.Printf("公网 IP: %s\n", ip)
+	now := time.Now()
 	for _, target := range targets {
 		items, err := backend.ListIngress(ctx, target)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s: 查询失败: %v\n", target.DisplayName(), err)
 			return 1
 		}
-		managed := 0
+		managed, own, expired := 0, 0, 0
 		for _, r := range items {
-			if r.IsManaged() {
-				managed++
+			if !r.IsManaged() {
+				continue
+			}
+			managed++
+			if m, ok := rules.ParseManaged(r.Description); ok && strings.EqualFold(m.Device, device) {
+				own++
+			}
+			if r.Expired(now) {
+				expired++
 			}
 		}
-		fmt.Printf("%s: 入方向规则 %d 条，其中受管 %d 条\n", target.DisplayName(), len(items), managed)
+		fmt.Printf("%s: 入方向规则 %d 条，受管 %d 条（本机 %d 条，超过 12 小时 %d 条）\n",
+			target.DisplayName(), len(items), managed, own, expired)
 	}
 	return 0
 }

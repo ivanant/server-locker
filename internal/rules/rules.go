@@ -10,12 +10,29 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
-const MarkerPrefix = "server-locker:v1:"
+const (
+	// MarkerPrefix starts every rule this tool manages.
+	MarkerPrefix = "server-locker:"
+)
+
+// maxDeviceLen keeps the device name close to the DNS hostname limit. The
+// Aliyun rule description allows up to 512 characters, so this is a display
+// constraint rather than an API one.
+const maxDeviceLen = 63
+
+// StaleAfter is how long a managed rule may survive without being refreshed.
+// It only matters for machines that were killed or lost power, because a
+// graceful exit removes this machine's rules explicitly.
+const StaleAfter = 12 * time.Hour
 
 var (
-	markerPattern = regexp.MustCompile(`^server-locker:v1:(\d+):([0-9a-f]{12})$`)
+	// New format: server-locker:<machine name>.
+	markerPattern = regexp.MustCompile(`^server-locker:(.+)$`)
+	// Legacy format: server-locker:v1:<unix_ms>:<device id>.
+	legacyPattern = regexp.MustCompile(`^server-locker:v1:(\d+):(.+)$`)
 	ErrRuleExists = errors.New("security group rule already exists")
 )
 
@@ -51,27 +68,65 @@ type Backend interface {
 }
 
 type Managed struct {
-	DeviceID  string
+	Device    string
 	CreatedAt time.Time
 }
 
-func NewDescription(deviceID string, at time.Time) string {
-	return fmt.Sprintf("%s%d:%s", MarkerPrefix, at.UnixMilli(), deviceID)
+// SanitizeDevice normalizes a machine name so it can live inside the rule
+// description: letters, digits, '.', '_' and '-' are kept, everything else
+// (including ':') becomes a single '-'. The result never contains ':' so the
+// marker stays parseable, and it is capped at maxDeviceLen runes.
+func SanitizeDevice(name string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.TrimSpace(name) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+			lastDash = r == '-'
+			continue
+		}
+		if b.Len() > 0 && !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if runes := []rune(out); len(runes) > maxDeviceLen {
+		out = strings.Trim(string(runes[:maxDeviceLen]), "-")
+	}
+	return out
 }
 
+// NewDescription returns the remark written to the security group rule, for
+// example "server-locker:ivan-pc".
+func NewDescription(device string) string {
+	device = SanitizeDevice(device)
+	if device == "" {
+		device = "unknown"
+	}
+	return MarkerPrefix + device
+}
+
+// ParseManaged accepts both the current "server-locker:<name>" format and the
+// legacy "server-locker:v1:<unix_ms>:<device id>" one. CreatedAt is only known
+// for legacy rules; current rules rely on the Aliyun CreateTime field.
 func ParseManaged(description string) (Managed, bool) {
-	m := markerPattern.FindStringSubmatch(description)
-	if m == nil {
-		return Managed{}, false
+	description = strings.TrimSpace(description)
+	if m := legacyPattern.FindStringSubmatch(description); m != nil {
+		ms, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil {
+			return Managed{}, false
+		}
+		return Managed{Device: m[2], CreatedAt: time.UnixMilli(ms)}, true
 	}
-	ms, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil {
-		return Managed{}, false
+	if m := markerPattern.FindStringSubmatch(description); m != nil {
+		device := SanitizeDevice(m[1])
+		if device == "" {
+			return Managed{}, false
+		}
+		return Managed{Device: device}, true
 	}
-	return Managed{
-		DeviceID:  m[2],
-		CreatedAt: time.UnixMilli(ms),
-	}, true
+	return Managed{}, false
 }
 
 func (r Rule) IsManaged() bool {
@@ -92,6 +147,22 @@ func (r Rule) SourceIP() string {
 
 func (r Rule) IsTCP() bool {
 	return strings.EqualFold(r.Protocol, "TCP")
+}
+
+// Expired reports whether a managed rule has outlived StaleAfter. A rule with
+// no usable creation time is never considered expired (safe by default).
+func (r Rule) Expired(now time.Time) bool {
+	if !r.IsManaged() {
+		return false
+	}
+	created := r.EffectiveTime()
+	return !created.IsZero() && created.Before(now.Add(-StaleAfter))
+}
+
+// IsLegacy reports whether the rule was written by a version that used
+// "server-locker:v1:<unix_ms>:<device id>" as the description.
+func (r Rule) IsLegacy() bool {
+	return legacyPattern.MatchString(strings.TrimSpace(r.Description))
 }
 
 func (r Rule) EffectiveTime() time.Time {
@@ -144,10 +215,10 @@ func SameCurrent(rule Rule, ip string, port int) bool {
 }
 
 type Result struct {
-	Added          int
-	Deduped        int
-	StaleDeleted   int
-	SkippedCleanup bool
+	Added      int
+	OwnRemoved int
+	Expired    int
+	Replaced   int
 }
 
 type Syncer struct {
@@ -157,20 +228,57 @@ type Syncer struct {
 }
 
 // Sync implements the refresh policy:
-//  1. add a new rule for every configured port (duplicates are allowed),
-//  2. remove older managed rules for the same current IP + port,
-//  3. remove every managed rule older than 24h, except rules kept as current.
+//  1. expire managed rules created more than 12h ago and replace legacy rules
+//     that occupy the current IP+port;
+//  2. add a rule for every configured port, described as "server-locker:<name>";
+//  3. remove this machine's older rules, whatever IP or port they cover.
 //
-// If an add fails, no cleanup is performed for the target.
-func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int, deviceID string) (Result, error) {
+// Rules reused after a duplicate error are never removed in the same pass.
+func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int, device string) (Result, error) {
 	var result Result
 	if len(ports) == 0 {
 		return result, errors.New("no ports configured")
+	}
+	device = SanitizeDevice(device)
+	if device == "" {
+		return result, errors.New("no device name")
 	}
 	now := s.now()
 	before, err := s.Backend.ListIngress(ctx, target)
 	if err != nil {
 		return result, fmt.Errorf("list rules: %w", err)
+	}
+
+	revoked := make(map[string]struct{})
+	var firstErr error
+
+	// Expire first: a rule that outlived 12h is removed. Legacy rules
+	// ("server-locker:v1:...") are also replaced when they occupy the current
+	// IP+port, because Aliyun rejects a duplicate tuple and the new description
+	// could otherwise never take over. This machine's own rules are left to the
+	// explicit removal step below so they are replaced without a gap.
+	for _, r := range before {
+		if sameDevice(r, device) {
+			continue
+		}
+		if !r.Expired(now) && !blocksCurrent(r, ip, ports) {
+			continue
+		}
+		if err := s.Backend.Revoke(ctx, target, r); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("expire %s rule %s: %w", target.DisplayName(), r.ID, err)
+			}
+			if s.Log != nil {
+				s.Log.Error("expire revoke failed", "target", target.DisplayName(), "rule", r.ID, "error", err)
+			}
+			continue
+		}
+		revoked[r.RuleKey()] = struct{}{}
+		if r.IsLegacy() {
+			result.Replaced++
+		} else {
+			result.Expired++
+		}
 	}
 
 	added := make(map[int]bool, len(ports))
@@ -181,7 +289,7 @@ func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int
 			Port:        port,
 			PortRange:   PortRange(port),
 			SourceCIDR:  ip + "/32",
-			Description: NewDescription(deviceID, now),
+			Description: NewDescription(device),
 			Policy:      "accept",
 			Priority:    1,
 		}
@@ -202,99 +310,90 @@ func (s *Syncer) Sync(ctx context.Context, target Target, ip string, ports []int
 		result.Added++
 	}
 
-	// Deduplicate current IP + port. Newly added rules are not in `before`,
-	// so for successful ports every matching old rule can be removed. In the
-	// duplicate-error fallback, keep the newest existing rule per port.
-	deleteKeys := make(map[string]Rule)
+	if !anyMap(added) && len(duplicateFallback) == 0 {
+		return result, errors.New("no rule was added")
+	}
+
+	// For a port that hit a duplicate, the newest existing managed rule for the
+	// same IP+port is the rule currently in effect; never delete it. It may
+	// belong to another machine sharing the NAT IP, or be a fresh legacy rule.
 	keepKeys := make(map[string]struct{})
-	fallbackUnresolved := false
 	for _, port := range ports {
+		if !duplicateFallback[port] {
+			continue
+		}
 		var matching []Rule
 		for _, r := range before {
+			if _, done := revoked[r.RuleKey()]; done {
+				continue
+			}
 			if SameCurrent(r, ip, port) {
 				matching = append(matching, r)
 			}
 		}
 		if len(matching) == 0 {
-			if duplicateFallback[port] {
-				fallbackUnresolved = true
-			}
-			continue
-		}
-		keep := Rule{}
-		if duplicateFallback[port] {
-			keep = newest(matching)
-			keepKeys[keep.RuleKey()] = struct{}{}
-		}
-		for _, r := range matching {
-			if keep.ID != "" && r.RuleKey() == keep.RuleKey() {
-				continue
-			}
-			deleteKeys[r.RuleKey()] = r
-		}
-	}
-
-	if !anyMap(added) && len(duplicateFallback) == 0 {
-		result.SkippedCleanup = true
-		return result, errors.New("no rule was added; cleanup skipped")
-	}
-	if fallbackUnresolved {
-		result.SkippedCleanup = true
-		if s.Log != nil {
-			s.Log.Warn("duplicate rule is not managed by server-locker; cleanup skipped", "target", target.DisplayName())
-		}
-	}
-
-	var firstErr error
-	for _, r := range deleteKeys {
-		if err := s.Backend.Revoke(ctx, target, r); err != nil {
-			result.SkippedCleanup = true
-			if firstErr == nil {
-				firstErr = fmt.Errorf("dedupe %s port %s: %w", target.DisplayName(), r.PortRange, err)
-			}
 			if s.Log != nil {
-				s.Log.Error("dedupe revoke failed", "target", target.DisplayName(), "rule", r.ID, "error", err)
+				s.Log.Warn("duplicate rule is not managed by server-locker", "target", target.DisplayName())
 			}
 			continue
 		}
-		result.Deduped++
-	}
-	if result.SkippedCleanup {
-		return result, firstErr
+		keepKeys[newest(matching).RuleKey()] = struct{}{}
 	}
 
-	cutoff := now.Add(-24 * time.Hour)
+	// Remove this machine's older rules now that the new ones are in place.
 	for _, r := range before {
-		if !r.IsManaged() {
+		if !sameDevice(r, device) {
 			continue
 		}
 		if _, keep := keepKeys[r.RuleKey()]; keep {
 			continue
 		}
-		if _, already := deleteKeys[r.RuleKey()]; already {
-			continue
-		}
-		created := r.EffectiveTime()
-		if created.IsZero() || !created.Before(cutoff) {
+		if _, done := revoked[r.RuleKey()]; done {
 			continue
 		}
 		if err := s.Backend.Revoke(ctx, target, r); err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("stale cleanup %s rule %s: %w", target.DisplayName(), r.ID, err)
+				firstErr = fmt.Errorf("remove own rule %s port %s: %w", target.DisplayName(), r.PortRange, err)
 			}
 			if s.Log != nil {
-				s.Log.Error("stale revoke failed", "target", target.DisplayName(), "rule", r.ID, "error", err)
+				s.Log.Error("remove own rule failed", "target", target.DisplayName(), "rule", r.ID, "error", err)
 			}
 			continue
 		}
-		result.StaleDeleted++
+		result.OwnRemoved++
 	}
 	return result, firstErr
 }
 
-// CleanupOwn removes only rules created by this device for the given source IP.
-// It is used by the manual cleanup command and never deletes other devices' rules.
-func CleanupOwn(ctx context.Context, backend Backend, target Target, ip, deviceID string) (int, error) {
+// blocksCurrent reports whether a legacy rule occupies the current IP and one
+// of the configured ports. Such a rule makes Authorize fail with a duplicate
+// error, so it has to be removed before the new description can be written.
+func blocksCurrent(rule Rule, ip string, ports []int) bool {
+	if !rule.IsLegacy() {
+		return false
+	}
+	for _, port := range ports {
+		if SameCurrent(rule, ip, port) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameDevice reports whether the rule carries this machine's name. Names are
+// compared case-insensitively so hostname casing does not matter.
+func sameDevice(rule Rule, device string) bool {
+	m, ok := ParseManaged(rule.Description)
+	return ok && strings.EqualFold(m.Device, device)
+}
+
+// CleanupDevice removes every rule carrying this machine's name, regardless of
+// source IP. It runs on exit, so it never touches rules of other machines.
+func CleanupDevice(ctx context.Context, backend Backend, target Target, device string) (int, error) {
+	device = SanitizeDevice(device)
+	if device == "" {
+		return 0, errors.New("no device name")
+	}
 	items, err := backend.ListIngress(ctx, target)
 	if err != nil {
 		return 0, fmt.Errorf("list rules: %w", err)
@@ -302,11 +401,7 @@ func CleanupOwn(ctx context.Context, backend Backend, target Target, ip, deviceI
 	deleted := 0
 	var firstErr error
 	for _, r := range items {
-		if !r.IsManaged() || r.SourceIP() != ip {
-			continue
-		}
-		m, ok := ParseManaged(r.Description)
-		if !ok || m.DeviceID != deviceID {
+		if !sameDevice(r, device) {
 			continue
 		}
 		if err := backend.Revoke(ctx, target, r); err != nil {
