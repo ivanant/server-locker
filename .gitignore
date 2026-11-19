@@ -8,26 +8,37 @@
 *.so
 *.dylib
 
-# Test binary, built with `go test -c`
-*.test
+# Environment and local secrets
+.env
+/config.json
+/internal/config/embedded/config.json
 
-# Code coverage profiles and other test artifacts
+# Build output
+/build/
+/dist/
+/bin/
+
+# Local dependency/build caches
+/.gomodcache/
+/.gocache/
+
+# Test and coverage artifacts
+*.test
 *.out
 coverage.*
 !coverage.go
 *.coverprofile
 profile.cov
 
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
+# Go workspace
 go.work
 go.work.sum
 
-# env file
-.env
+# OS/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
 
-# Editor/IDE
-# .idea/
-# .vscode/
+# Dependency directories (remove the comment below to include it)
+# vendor/

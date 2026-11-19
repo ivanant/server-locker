@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "provider": "aliyun",
+  "aliyun": {
+    "access_key_id": "",
+    "access_key_secret": "",
+    "targets": [
+      {
+        "region_id": "cn-hangzhou",
+        "security_group_name": ""
+      }
+    ]
+  },
+  "ports": [22, 3900, 3389],
+  "refresh_minutes": 30
+}
