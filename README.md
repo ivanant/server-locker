@@ -123,6 +123,14 @@ dist/server-locker_macos_arm64
 dist/server-locker_linux_amd64
 ```
 
+macOS 还会额外打一个分发包：
+
+```text
+dist/server-locker-macos-arm64.tar.gz
+```
+
+解压出来 `server-locker_macos_arm64` 已是 `0755`，接收方双击即可运行，不需要 `chmod`。Windows 上打包时脚本会重写 tar 头里的权限位（Windows 文件系统没有 Unix 执行位）；在 macOS/Linux 上构建则由 `tar` 直接保留真实权限。
+
 不构建 macOS amd64，也不构建 Linux ARM。
 
 Windows 运行：
