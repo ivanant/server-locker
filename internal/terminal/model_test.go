@@ -66,11 +66,49 @@ func TestViewError(t *testing.T) {
 		},
 	})
 	view := m.View()
-	if !strings.Contains(view, "解锁失败") || !strings.Contains(view, "网络超时") {
+	if !strings.Contains(view, "解锁失败") || !strings.Contains(view, "按 e 查看错误") {
 		t.Fatalf("view = %q", view)
+	}
+	if strings.Contains(view, "网络超时") {
+		t.Fatalf("error detail should stay hidden: %q", view)
 	}
 	if len(strings.Split(view, "\n")) != 3 {
 		t.Fatalf("view = %q", view)
+	}
+
+	m = update(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	view = m.View()
+	if !strings.Contains(view, "网络超时") {
+		t.Fatalf("e should reveal error detail: %q", view)
+	}
+	if !strings.Contains(view, "e 关闭错误") {
+		t.Fatalf("help line = %q", view)
+	}
+
+	m = update(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if strings.Contains(m.View(), "网络超时") {
+		t.Fatalf("esc should hide error detail: %q", m.View())
+	}
+}
+
+func TestErrorLogsAreBufferedWithoutDuplicates(t *testing.T) {
+	m := newTestModel()
+	m = update(t, m, app.Event{
+		Kind: app.EventState,
+		State: app.Snapshot{
+			Status: app.StatusError,
+			At:     time.Now(),
+			Err:    "网络超时",
+		},
+	})
+	m = update(t, m, app.Event{Kind: app.EventLog, Text: "解锁失败：网络超时"})
+	m = update(t, m, app.Event{Kind: app.EventLog, Text: "旧目标：同步失败：连接超时"})
+
+	if len(m.errs) != 2 {
+		t.Fatalf("errs = %q", m.errs)
+	}
+	if m.errs[0] != "解锁失败：网络超时" || m.errs[1] != "旧目标：同步失败：连接超时" {
+		t.Fatalf("errs = %q", m.errs)
 	}
 }
 

@@ -38,3 +38,16 @@ build_one() {
 build_one windows amd64 dist/server-locker_windows_amd64.exe
 build_one darwin arm64 dist/server-locker_macos_arm64
 build_one linux amd64 dist/server-locker_linux_amd64
+
+# macOS rejects downloads that lost their exec bit; tar on a Unix host stores the
+# real mode, so the extracted binary runs without a chmod on the receiving Mac.
+package_macos() {
+  local bin="dist/server-locker_macos_arm64"
+  local out="dist/server-locker-macos-arm64.tar.gz"
+  chmod 755 "$bin"
+  rm -f "$out"
+  tar -czf "$out" -C dist server-locker_macos_arm64
+  echo "macOS archive: $out"
+}
+
+package_macos
