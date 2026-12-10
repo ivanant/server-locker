@@ -31,12 +31,12 @@
 
 因此去掉了跨进程的 `status` 和 `cleanup` 命令；需要查看状态时看运行中的终端，或者使用只读的 `doctor`。
 
-终端界面固定三行，使用 Bubble Tea inline 模式，日志保留在上方：
+终端界面使用 Bubble Tea inline 模式，默认三行。错误不再逐条滚动打印，而是保存为最近错误；按 `e` 展开或收起错误详情：
 
 ```text
 [18:02:13] 解锁成功 | 下次刷新 18:32:13
 18:24  [########################----------------]
-r 刷新   q 退出
+r 刷新   e 错误详情   q 退出
 ```
 
 ## 配置
@@ -122,6 +122,14 @@ dist/server-locker_windows_amd64.exe
 dist/server-locker_macos_arm64
 dist/server-locker_linux_amd64
 ```
+
+macOS 还会额外打一个分发包：
+
+```text
+dist/server-locker-macos-arm64.tar.gz
+```
+
+解压出来 `server-locker_macos_arm64` 已是 `0755`，接收方双击即可运行，不需要 `chmod`。Windows 上打包时脚本会重写 tar 头里的权限位（Windows 文件系统没有 Unix 执行位）；在 macOS/Linux 上构建则由 `tar` 直接保留真实权限。
 
 不构建 macOS amd64，也不构建 Linux ARM。
 
