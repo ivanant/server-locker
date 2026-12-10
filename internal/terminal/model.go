@@ -24,7 +24,11 @@ type Model struct {
 	width   int
 	noColor bool
 	total   time.Duration
+	errs    []string
+	showErr bool
 }
+
+const maxErrors = 50
 
 func New(events <-chan app.Event, refresh func(), noColor bool, total time.Duration) Model {
 	if total <= 0 {
@@ -57,6 +61,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refresh()
 			}
 			return m, nil
+		case "e":
+			m.showErr = !m.showErr
+			return m, nil
+		case "esc":
+			m.showErr = false
+			return m, nil
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		}
@@ -72,10 +82,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.Kind {
 		case app.EventState:
 			m.state = msg.State
+			if msg.State.Status == app.StatusError && msg.State.Err != "" {
+				m.errs = appendError(m.errs, "解锁失败："+msg.State.Err)
+			}
 			return m, m.waitEvent()
 		case app.EventLog:
 			text := strings.Join(strings.Fields(msg.Text), " ")
-			return m, tea.Batch(tea.Println(text), m.waitEvent())
+			m.errs = appendError(m.errs, text)
+			return m, m.waitEvent()
 		}
 		return m, m.waitEvent()
 	}
@@ -91,11 +105,20 @@ func (m Model) View() string {
 		width = 120
 	}
 
-	line1 := m.statusLine(width)
-	line2 := m.progressLine(width)
-	line3 := "r 刷新   q 退出"
+	lines := []string{m.statusLine(width), m.progressLine(width)}
+	if m.showErr {
+		lines = append(lines, m.errorPanel(width)...)
+	}
+	lines = append(lines, m.helpLine())
 
-	return strings.Join([]string{line1, line2, line3}, "\n")
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) helpLine() string {
+	if m.showErr {
+		return "e 关闭错误   r 刷新   q 退出"
+	}
+	return "r 刷新   e 错误详情   q 退出"
 }
 
 func (m Model) statusLine(width int) string {
@@ -114,11 +137,7 @@ func (m Model) statusLine(width int) string {
 		text = fmt.Sprintf("[%s] 正在解锁...", stamp)
 		style = style.Foreground(lipgloss.Color("3"))
 	case app.StatusError:
-		errText := strings.Join(strings.Fields(m.state.Err), " ")
-		if errText == "" {
-			errText = "未知错误"
-		}
-		text = fmt.Sprintf("[%s] 解锁失败：%s", stamp, errText)
+		text = fmt.Sprintf("[%s] 解锁失败，按 e 查看错误", stamp)
 		style = style.Foreground(lipgloss.Color("1"))
 	default:
 		text = fmt.Sprintf("[%s] 正在启动...", stamp)
@@ -128,6 +147,39 @@ func (m Model) statusLine(width int) string {
 		return text
 	}
 	return style.Render(text)
+}
+
+// errorPanel renders the buffered error messages instead of printing them
+// above the interface, so repeated timeouts do not flood the terminal.
+func (m Model) errorPanel(width int) []string {
+	out := []string{"最近错误（e 关闭）:"}
+	if len(m.errs) == 0 {
+		return append(out, "  暂无错误记录")
+	}
+	start := 0
+	if len(m.errs) > 8 {
+		start = len(m.errs) - 8
+	}
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	for _, text := range m.errs[start:] {
+		line := runewidth.Truncate("  "+text, width-1, "…")
+		if !m.noColor {
+			line = style.Render(line)
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func appendError(errs []string, text string) []string {
+	if text == "" || (len(errs) > 0 && errs[len(errs)-1] == text) {
+		return errs
+	}
+	errs = append(errs, text)
+	if len(errs) > maxErrors {
+		errs = errs[len(errs)-maxErrors:]
+	}
+	return errs
 }
 
 func (m Model) progressLine(width int) string {
